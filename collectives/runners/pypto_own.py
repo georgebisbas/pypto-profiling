@@ -201,6 +201,13 @@ def host_orch(
 def _render_host_mesh(count: int, nranks: int, dattr: str, dtype_bytes: int, core_num: int = 1) -> str:
     sz, nr = count, nranks
     stage_rows, stage_cols = _stage_params(sz, dtype_bytes)
+    # core_num=0 means "auto" per plan 100 Phase A: the DSL omits the kwarg
+    # so LowerHostTensorCollectives selects the width from (payload, P). The
+    # policy caps at 16 blocks, so size the signal to 16 lanes to let the auto
+    # width reach its ceiling; a narrower signal would clamp the auto width.
+    is_auto = core_num == 0
+    signal_lanes = 16 if is_auto else core_num
+    allreduce_kwargs = "op=pld.ReduceOp.Sum" if is_auto else f"op=pld.ReduceOp.Sum, core_num={core_num}"
     return f"""\
 import pypto.language as pl
 import pypto.language.distributed as pld
@@ -239,13 +246,13 @@ def host_orch(
     outputs: pl.Out[pl.Tensor[[{nr}, 1, {sz}], pl.{dattr}]],
 ) -> pl.Tensor[[{nr}, 1, {sz}], pl.{dattr}]:
     data_buf = pld.alloc_window_buffer({sz} * pl.{dattr}.get_byte())
-    signal_buf = pld.alloc_window_buffer({nr * core_num} * pl.INT32.get_byte())
+    signal_buf = pld.alloc_window_buffer({nr * signal_lanes} * pl.INT32.get_byte())
     for r in pl.range({nr}):
         data = pld.window(data_buf, [1, {sz}], dtype=pl.{dattr})
         publish_orch(inputs[r], data, device=r)
     data = pld.window(data_buf, [1, {sz}], dtype=pl.{dattr})
-    signal = pld.window(signal_buf, [{nr}, {core_num}], dtype=pl.INT32)
-    data = pld.tensor.allreduce(data, signal, op=pld.ReduceOp.Sum, core_num={core_num})
+    signal = pld.window(signal_buf, [{nr}, {signal_lanes}], dtype=pl.INT32)
+    data = pld.tensor.allreduce(data, signal, {allreduce_kwargs})
     # The @pl.jit specializer does not model pld.tensor.allreduce as
     # shape-preserving, so re-derive the window view to restore the local
     # metadata the consume dispatch needs.
@@ -416,9 +423,16 @@ class PyptoCollectiveSession:
             raise ValueError("pypto-host ring supports fp32 only")
         # core_num is a HOST-builtin mesh-only launch width: the InCore
         # composite lowers via LowerCompositeOps which requires core_num == 1,
-        # and the ring builtin launches a single block.
-        if self.core_num < 1:
-            raise ValueError(f"core_num must be >= 1, got {self.core_num}")
+        # and the ring builtin launches a single block. core_num == 0 means
+        # "auto" per plan 100 Phase A: the DSL omits the kwarg so the compiler
+        # selects the width from (payload, P).
+        if self.core_num < 0:
+            raise ValueError(f"core_num must be >= 0 (0=auto), got {self.core_num}")
+        if self.core_num == 0 and (self.mode != "host" or self.variant != "mesh"):
+            raise ValueError(
+                f"core_num=0 (auto) requires mode='host' variant='mesh' "
+                f"(got mode={self.mode!r} variant={self.variant!r})"
+            )
         if self.core_num > 1 and (self.mode != "host" or self.variant != "mesh"):
             raise ValueError(
                 f"core_num={self.core_num} requires mode='host' variant='mesh' "
@@ -642,7 +656,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--mode", choices=("composite", "host"), default="composite")
     parser.add_argument("--dtype", choices=("fp32", "fp16"), default="fp32")
     parser.add_argument("--core-num", type=int, default=1,
-                        help="AIV blocks for the HOST builtin mesh path (mode=host, variant=mesh)")
+                        help="AIV blocks for the HOST builtin mesh path (mode=host, variant=mesh); "
+                             "0 = auto-select per plan 100 Phase A policy")
     parser.add_argument("--rounds", type=int, default=3)
     parser.add_argument("--batch", type=int, default=1, help="Back-to-back rt.run per round (amortises dispatch)")
     parser.add_argument("--persistent", action="store_true",

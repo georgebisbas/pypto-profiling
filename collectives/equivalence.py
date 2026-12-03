@@ -123,8 +123,10 @@ class EquivalenceCase:
             raise ValueError(f"p must be >= 2, got {self.p}")
         if self.count <= 0:
             raise ValueError(f"count must be positive, got {self.count}")
-        if self.core_num < 1:
-            raise ValueError(f"core_num must be >= 1, got {self.core_num}")
+        # core_num == 0 means "auto" (plan 100 Phase A): the pypto-host runner
+        # omits the kwarg so LowerHostTensorCollectives selects the width.
+        if self.core_num < 0:
+            raise ValueError(f"core_num must be >= 0 (0=auto), got {self.core_num}")
         if self.variant == "ring" and self.count % self.p != 0:
             # pypto composite/host ring support non-divisible sizes; simpler
             # ring requires divisibility and will skip at runtime (registry).
